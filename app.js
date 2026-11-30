@@ -62,6 +62,7 @@ const state = {
     lastModalScrollTop: 0,
     isScrollingUp: false,
     isNavigating: false,
+    isClosing: false,
     navTimeout: null,
 };
 const grid = document.getElementById('grid');
@@ -154,11 +155,38 @@ function getShareUrl() {
     return `${baseUrl}/${slug}.html`;
 }
 
+// Copy text, falling back to a hidden text field where the Clipboard API is
+// missing (plain-HTTP pages, some in-app browsers). Always returns a promise.
+function writeClipboard(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        return navigator.clipboard.writeText(text);
+    }
+    return new Promise((resolve, reject) => {
+        const previousFocus = document.activeElement;
+        const field = document.createElement('textarea');
+        field.value = text;
+        field.setAttribute('readonly', '');
+        field.style.position = 'fixed';
+        field.style.top = '0';
+        field.style.opacity = '0';
+        document.body.appendChild(field);
+        field.select();
+        let copied = false;
+        try {
+            copied = document.execCommand('copy');
+        } catch (e) { /* not supported */ }
+        field.remove();
+        if (previousFocus && previousFocus.focus) previousFocus.focus({ preventScroll: true });
+        if (copied) resolve();
+        else reject(new Error('Copying is not supported in this browser'));
+    });
+}
+
 function copyShareUrl() {
     const url = getShareUrl();
     paperSound.unlock();
 
-    navigator.clipboard.writeText(url).then(() => {
+    writeClipboard(url).then(() => {
         if (window._haptics) window._haptics.trigger('success');
         paperSound.play('copied');
         shareBtn.classList.add('copied');
@@ -294,6 +322,8 @@ const paperSound = (() => {
             out.connect(lowCut).connect(limiter).connect(ctx.destination);
             return true;
         } catch (e) {
+            // Don't leave a half-built context running; the next click retries.
+            try { if (ctx) ctx.close(); } catch (err) { /* ignore */ }
             ctx = null;
             return false;
         }
@@ -359,7 +389,9 @@ const paperSound = (() => {
     function unlock() {
         if (!setup()) return false;
         try {
-            if (ctx.state === 'suspended') {
+            // 'suspended' before the first gesture; 'interrupted' on iOS after
+            // a call or an app switch. Both need resume() from a gesture.
+            if (ctx.state !== 'running') {
                 const resuming = ctx.resume();
                 // Sound is decoration; a blocked resume is not an error.
                 if (resuming) resuming.catch(() => {});
@@ -419,6 +451,7 @@ const paperSound = (() => {
 
 function openModal(index, card) {
     cancelPendingNavigation();
+    state.isClosing = false;
     state.currentIndex = index;
     state.clickedCard = card;
 
@@ -498,6 +531,8 @@ function openModal(index, card) {
 
 function closeModal() {
     cancelPendingNavigation();
+    // Cleared once the modal stops being active, when the close is finished.
+    state.isClosing = true;
 
     // Restore theme-color to match page background
     var isDark = document.documentElement.classList.contains('dark-mode');
@@ -546,6 +581,7 @@ function closeModal() {
                 // Reset modal state
                 modal.classList.remove('active');
                 modal.setAttribute('aria-hidden', 'true');
+                state.isClosing = false;
                 if (state.clickedCard) state.clickedCard.focus({ preventScroll: true });
                 modalPaper.classList.remove('fullscreen');
                 modalPaper.style.cssText = '';
@@ -600,6 +636,7 @@ function closeModal() {
                 setTimeout(() => {
                     modal.classList.remove('active');
                     modal.setAttribute('aria-hidden', 'true');
+                    state.isClosing = false;
                     if (state.clickedCard) state.clickedCard.focus({ preventScroll: true });
                     modalPaper.style.cssText = '';
                     cardContent.style.cssText = '';
@@ -612,6 +649,7 @@ function closeModal() {
     } else {
         modal.classList.remove('active');
         modal.setAttribute('aria-hidden', 'true');
+        state.isClosing = false;
 
         document.body.classList.remove('modal-open');
         document.body.style.top = '';
@@ -620,12 +658,17 @@ function closeModal() {
     }
 }
 
-closeBtn.addEventListener('click', () => {
+// Close the poem from a click or key press. Ignored while it is already
+// closing, so repeated presses don't stack sounds or restart the animation.
+function requestClose() {
+    if (state.isClosing) return;
     if (window._haptics) window._haptics.trigger('light');
     paperSound.play('close');
     closeModal();
     setTimeout(clearHash, 550);
-});
+}
+
+closeBtn.addEventListener('click', requestClose);
 
 // Navigation arrows
 navPrev.addEventListener('click', () => {
@@ -649,17 +692,12 @@ poemNavNext.addEventListener('click', () => {
     navigatePoem(1);
 });
 
-poemNavClose.addEventListener('click', () => {
-    if (window._haptics) window._haptics.trigger('light');
-    paperSound.play('close');
-    closeModal();
-    setTimeout(clearHash, 550);
-});
+poemNavClose.addEventListener('click', requestClose);
 
 function navigatePoem(direction) {
     // Ignore repeat presses until the current poem has faded out; otherwise
     // both calls compute their target from the same (stale) currentIndex.
-    if (state.isNavigating) return;
+    if (state.isNavigating || state.isClosing) return;
     state.isNavigating = true;
     // Only buttons and arrow keys call this, so it always follows a gesture.
     paperSound.play(direction > 0 ? 'next' : 'prev');
@@ -738,22 +776,16 @@ function navigatePoem(direction) {
 }
 
 modal.addEventListener('click', (e) => {
-    if (e.target === modal) {
-        if (window._haptics) window._haptics.trigger('light');
-        paperSound.play('close');
-        closeModal();
-        setTimeout(clearHash, 550);
-    }
+    if (e.target === modal) requestClose();
 });
 
 document.addEventListener('keydown', (e) => {
-    if (!modal.classList.contains('active')) return;
+    // While the poem is closing it is still 'active' for the animation, but
+    // keys should no longer act on it.
+    if (!modal.classList.contains('active') || state.isClosing) return;
     
     if (e.key === 'Escape') {
-        if (window._haptics) window._haptics.trigger('light');
-        paperSound.play('close');
-        closeModal();
-        setTimeout(clearHash, 550);
+        requestClose();
     } else if (e.key === 'Tab') {
         // Trap focus within the modal so Tab can't escape into the (hidden) page.
         const focusable = Array.from(
