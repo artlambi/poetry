@@ -55,15 +55,27 @@ function rafThrottle(handler) {
     };
 }
 
+// Visitors who ask for reduced motion get fades in place of movement. The
+// stylesheet handles most of it (see the end of style.css); the script only
+// needs this for the poem's open/close and for keyboard scrolling.
+const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+function scrollBehavior() {
+    return prefersReducedMotion.matches ? 'auto' : 'smooth';
+}
+
 const state = {
     currentIndex: 0,
     clickedCard: null,
+    openedWithKeyboard: false,
     savedScrollPosition: 0,
     lastModalScrollTop: 0,
     isScrollingUp: false,
     isNavigating: false,
     isClosing: false,
     navTimeout: null,
+    wordsTimeout: null,
+    enterTimeout: null,
 };
 const grid = document.getElementById('grid');
 const modal = document.getElementById('modal');
@@ -232,7 +244,7 @@ displayPoems.forEach((poem, index) => {
             e.preventDefault();
             if (window._haptics) window._haptics.trigger('medium');
             paperSound.play('open');
-            openModal(index, card);
+            openModal(index, card, true);
             updateHash();
         }
     });
@@ -266,6 +278,16 @@ displayPoems.forEach((poem, index) => {
 // without appearing right under the header first (see style.css).
 document.documentElement.classList.add('poems-ready');
 
+// Stop the timers that finish a poem's entrance, and undo what they would
+// have undone, so an interrupted entrance can't act on the next poem.
+function clearEnterTimers() {
+    clearTimeout(state.wordsTimeout);
+    clearTimeout(state.enterTimeout);
+    state.wordsTimeout = null;
+    state.enterTimeout = null;
+    modalTitle.style.opacity = '';
+}
+
 // Cancel a poem navigation that is still in its fade-out window. Without
 // this, the pending timeout in navigatePoem fires after the modal is closed
 // or reopened: it swaps the modal content, rewrites the hash, and hides the
@@ -276,6 +298,7 @@ function cancelPendingNavigation() {
         state.navTimeout = null;
     }
     state.isNavigating = false;
+    clearEnterTimers();
     // Drop the fade-out/fade-in classes so their `forwards` animations can't
     // leave the next modal's title and words invisible.
     modalPaper.querySelector('.card-content').classList.remove('transitioning-out', 'transitioning-in');
@@ -449,11 +472,12 @@ const paperSound = (() => {
     return { play, unlock };
 })();
 
-function openModal(index, card) {
+function openModal(index, card, viaKeyboard = false) {
     cancelPendingNavigation();
     state.isClosing = false;
     state.currentIndex = index;
     state.clickedCard = card;
+    state.openedWithKeyboard = viaKeyboard;
 
     const poem = displayPoems[state.currentIndex];
     
@@ -488,6 +512,7 @@ function openModal(index, card) {
     
     // Set initial position to match the card
     modalPaper.style.transition = 'none';
+    if (prefersReducedMotion.matches) modalPaper.style.opacity = '0';
     modalPaper.classList.remove('fullscreen');
     modalPaper.style.top = rect.top + 'px';
     modalPaper.style.left = rect.left + 'px';
@@ -502,13 +527,14 @@ function openModal(index, card) {
     modal.setAttribute('aria-hidden', 'false');
     
     // Animate to fullscreen
-    modalPaper.style.transition = 'all 0.5s cubic-bezier(0.4, 0, 0.2, 1)';
+    modalPaper.style.transition = prefersReducedMotion.matches ? 'opacity 0.2s ease' : '';
     modalPaper.style.top = '0';
     modalPaper.style.left = '0';
     modalPaper.style.width = '100vw';
     modalPaper.style.height = '100vh';
     modalPaper.style.bottom = '';
     modalPaper.classList.add('fullscreen');
+    if (prefersReducedMotion.matches) modalPaper.style.opacity = '1';
     modal.classList.remove('scrolling-up'); // Ensure nav is hidden on open
 
     // Reset scroll tracking
@@ -518,6 +544,7 @@ function openModal(index, card) {
     // Lock body scroll
     document.body.style.top = `-${state.savedScrollPosition}px`;
     document.body.classList.add('modal-open');
+    document.documentElement.classList.add('poem-open');
 
     // Update theme-color to match modal background so Safari toolbar is seamless
     var isDark = document.documentElement.classList.contains('dark-mode');
@@ -529,10 +556,25 @@ function openModal(index, card) {
     }, 100);
 }
 
+// Hand focus back to the poem's card when the modal closes, so Tab carries on
+// from there. The card's focus style is the same lift as its hover style, so
+// it must only show for someone who opened the poem from the keyboard: a
+// mouse user would otherwise see the card stay lifted, title showing, with
+// the cursor nowhere near it. `focusVisible` says so explicitly, because the
+// browser's own guess is wrong after Escape (a key press, so it would show
+// the focus style even though the poem was opened with a click).
+function restoreCardFocus() {
+    if (!state.clickedCard) return;
+    state.clickedCard.focus({ preventScroll: true, focusVisible: state.openedWithKeyboard });
+}
+
 function closeModal() {
     cancelPendingNavigation();
     // Cleared once the modal stops being active, when the close is finished.
     state.isClosing = true;
+
+    // Give the page its own colour back; it fades while the poem closes.
+    document.documentElement.classList.remove('poem-open');
 
     // Restore theme-color to match page background
     var isDark = document.documentElement.classList.contains('dark-mode');
@@ -541,7 +583,9 @@ function closeModal() {
     // Reset share button state
     shareBtn.classList.remove('copied');
 
-    const isMobile = window.innerWidth <= 768;
+    // Visitors who asked for reduced motion get a plain fade; everyone else,
+    // phones included, sees the poem shrink back onto its card.
+    const fadeOnly = prefersReducedMotion.matches;
     
     if (state.clickedCard) {
         // Reset modal scroll position and remove scrolled class
@@ -566,8 +610,8 @@ function closeModal() {
         }
         
         // Remove settled so inline styles take effect again for close animation
-        if (isMobile) {
-            // On mobile: fade out modal, then restore scroll, then show card
+        if (fadeOnly) {
+            // Fade out the poem, then restore scroll, then show the card
             modalPaper.style.transition = 'opacity 0.25s ease';
             modalPaper.style.opacity = '0';
             
@@ -582,7 +626,7 @@ function closeModal() {
                 modal.classList.remove('active');
                 modal.setAttribute('aria-hidden', 'true');
                 state.isClosing = false;
-                if (state.clickedCard) state.clickedCard.focus({ preventScroll: true });
+                restoreCardFocus();
                 modalPaper.classList.remove('fullscreen');
                 modalPaper.style.cssText = '';
 
@@ -599,7 +643,7 @@ function closeModal() {
                 navNext.style.cssText = '';
             }, 250);
         } else {
-            // On desktop: full position animation
+            // Shrink the poem back onto its card
             // Unlock scroll and restore position
             
             document.body.classList.remove('modal-open');
@@ -637,7 +681,7 @@ function closeModal() {
                     modal.classList.remove('active');
                     modal.setAttribute('aria-hidden', 'true');
                     state.isClosing = false;
-                    if (state.clickedCard) state.clickedCard.focus({ preventScroll: true });
+                    restoreCardFocus();
                     modalPaper.style.cssText = '';
                     cardContent.style.cssText = '';
                     modalControls.style.cssText = '';
@@ -654,7 +698,7 @@ function closeModal() {
         document.body.classList.remove('modal-open');
         document.body.style.top = '';
         window.scrollTo(0, state.savedScrollPosition);
-        if (state.clickedCard) state.clickedCard.focus({ preventScroll: true });
+        restoreCardFocus();
     }
 }
 
@@ -709,6 +753,10 @@ function navigatePoem(direction) {
 
     const cardContent = modalPaper.querySelector('.card-content');
 
+    // A previous poem may still be arriving: end its entrance cleanly first.
+    clearEnterTimers();
+    cardContent.classList.remove('transitioning-in');
+
     // Start exit animation
     cardContent.classList.add('transitioning-out');
 
@@ -727,6 +775,7 @@ function navigatePoem(direction) {
         modalTitle.style.opacity = '0';
 
         // Wrap words and set initial state (invisible)
+        modalText.classList.remove('words-in');
         modalText.innerHTML = wrapWords(poem.text);
 
         // Update image if available
@@ -762,12 +811,12 @@ function navigatePoem(direction) {
         cardContent.classList.add('transitioning-in');
         
         // Animate words in sequence (CSS-driven stagger; see style.css)
-        setTimeout(() => {
+        state.wordsTimeout = setTimeout(() => {
             animateWordsIn(modalText);
         }, 100);
         
         // Remove enter animation class after it completes
-        setTimeout(() => {
+        state.enterTimeout = setTimeout(() => {
             cardContent.classList.remove('transitioning-in');
             // Reset title opacity
             modalTitle.style.opacity = '';
@@ -809,11 +858,11 @@ document.addEventListener('keydown', (e) => {
     } else if (e.key === 'ArrowUp') {
         // Scroll up
         e.preventDefault();
-        modalPaper.scrollBy({ top: -40, behavior: 'smooth' });
+        modalPaper.scrollBy({ top: -40, behavior: scrollBehavior() });
     } else if (e.key === 'ArrowDown') {
         // Scroll down
         e.preventDefault();
-        modalPaper.scrollBy({ top: 40, behavior: 'smooth' });
+        modalPaper.scrollBy({ top: 40, behavior: scrollBehavior() });
     } else if (e.key === 'ArrowLeft') {
         // Navigate to previous poem (always works)
         e.preventDefault();
@@ -826,16 +875,16 @@ document.addEventListener('keydown', (e) => {
         navigatePoem(1);
     } else if (e.key === 'PageUp') {
         e.preventDefault();
-        modalPaper.scrollBy({ top: -window.innerHeight * 0.8, behavior: 'smooth' });
+        modalPaper.scrollBy({ top: -window.innerHeight * 0.8, behavior: scrollBehavior() });
     } else if (e.key === 'PageDown' || e.key === ' ') {
         e.preventDefault();
-        modalPaper.scrollBy({ top: window.innerHeight * 0.8, behavior: 'smooth' });
+        modalPaper.scrollBy({ top: window.innerHeight * 0.8, behavior: scrollBehavior() });
     } else if (e.key === 'Home') {
         e.preventDefault();
-        modalPaper.scrollTo({ top: 0, behavior: 'smooth' });
+        modalPaper.scrollTo({ top: 0, behavior: scrollBehavior() });
     } else if (e.key === 'End') {
         e.preventDefault();
-        modalPaper.scrollTo({ top: modalPaper.scrollHeight, behavior: 'smooth' });
+        modalPaper.scrollTo({ top: modalPaper.scrollHeight, behavior: scrollBehavior() });
     }
 });
 
@@ -922,7 +971,7 @@ cardWrappers.forEach((wrapper, index) => {
     const row = Math.floor(index / cardsPerRow);
     setTimeout(() => {
         wrapper.classList.add('visible');
-    }, 500 + (row * 120));
+    }, 300 + (row * 120));
 });
 
 // Bio text scroll animation
@@ -943,13 +992,17 @@ if (bioText) {
     observer.observe(bioText);
 }
 
-// Bio image zoom effect on scroll (disabled on mobile)
-const isMobile = window.matchMedia('(max-width: 768px)').matches;
-
-if (!isMobile) {
+// Bio image zoom effect on scroll. Skipped while the bio is stacked (the
+// same 900px breakpoint as style.css, which drops the transform there). The
+// query is checked on every update rather than once at load, so the zoom
+// picks up again after a resize or a rotation into the side-by-side layout.
+{
+    const bioStacked = window.matchMedia('(max-width: 900px)');
     const bioPortraits = document.querySelectorAll('.bio-portrait');
     
     function updateBioImageZoom() {
+        if (bioStacked.matches) return;
+
         bioPortraits.forEach(portrait => {
             const rect = portrait.getBoundingClientRect();
             const windowHeight = window.innerHeight;
@@ -969,6 +1022,8 @@ if (!isMobile) {
 
     // Update on scroll
     window.addEventListener('scroll', rafThrottle(updateBioImageZoom));
+    // Leaving the stacked layout: catch up without waiting for a scroll
+    bioStacked.addEventListener('change', updateBioImageZoom);
     // Initial update
     updateBioImageZoom();
 }
