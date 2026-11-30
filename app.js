@@ -72,6 +72,7 @@ const state = {
     lastModalScrollTop: 0,
     isScrollingUp: false,
     isNavigating: false,
+    isClosing: false,
     navTimeout: null,
     wordsTimeout: null,
     enterTimeout: null,
@@ -166,11 +167,40 @@ function getShareUrl() {
     return `${baseUrl}/${slug}.html`;
 }
 
+// Copy text, falling back to a hidden text field where the Clipboard API is
+// missing (plain-HTTP pages, some in-app browsers). Always returns a promise.
+function writeClipboard(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        return navigator.clipboard.writeText(text);
+    }
+    return new Promise((resolve, reject) => {
+        const previousFocus = document.activeElement;
+        const field = document.createElement('textarea');
+        field.value = text;
+        field.setAttribute('readonly', '');
+        field.style.position = 'fixed';
+        field.style.top = '0';
+        field.style.opacity = '0';
+        document.body.appendChild(field);
+        field.select();
+        let copied = false;
+        try {
+            copied = document.execCommand('copy');
+        } catch (e) { /* not supported */ }
+        field.remove();
+        if (previousFocus && previousFocus.focus) previousFocus.focus({ preventScroll: true });
+        if (copied) resolve();
+        else reject(new Error('Copying is not supported in this browser'));
+    });
+}
+
 function copyShareUrl() {
     const url = getShareUrl();
+    paperSound.unlock();
 
-    navigator.clipboard.writeText(url).then(() => {
+    writeClipboard(url).then(() => {
         if (window._haptics) window._haptics.trigger('success');
+        paperSound.play('copied');
         shareBtn.classList.add('copied');
 
         setTimeout(() => {
@@ -204,6 +234,7 @@ displayPoems.forEach((poem, index) => {
     `;
     card.addEventListener('click', function() {
         if (window._haptics) window._haptics.trigger('medium');
+        paperSound.play('open');
         openModal(index, card);
         updateHash();
     });
@@ -212,6 +243,7 @@ displayPoems.forEach((poem, index) => {
         if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             if (window._haptics) window._haptics.trigger('medium');
+            paperSound.play('open');
             openModal(index, card, true);
             updateHash();
         }
@@ -272,8 +304,177 @@ function cancelPendingNavigation() {
     modalPaper.querySelector('.card-content').classList.remove('transitioning-out', 'transitioning-in');
 }
 
+// Soft paper sounds, synthesized with Web Audio. Opening or closing a poem
+// makes a tiny tick when the card is picked up, a quiet rustle while it
+// moves, and a softer tick when it settles; turning to another poem and the
+// theme switch have their own lighter variants. They are called from the
+// click/key handlers rather than from openModal, so a poem opened from the URL
+// on page load (no user gesture) stays silent.
+const paperSound = (() => {
+    // Mix with the visitor's own audio and respect the iOS silent switch.
+    try {
+        if (navigator.audioSession) navigator.audioSession.type = 'ambient';
+    } catch (e) { /* not supported */ }
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const VOLUME = 0.12; // overall level; everything below is relative to it
+    let ctx = null;
+    let out = null;
+    let noise = null;
+
+    // Created on the first click, since browsers only allow audio after one.
+    function setup() {
+        if (ctx) return true;
+        if (!AudioCtx) return false;
+        try {
+            ctx = new AudioCtx();
+            noise = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+            const data = noise.getChannelData(0);
+            for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+
+            out = ctx.createGain();
+            out.gain.value = VOLUME;
+            const lowCut = ctx.createBiquadFilter();
+            lowCut.type = 'highpass';
+            lowCut.frequency.value = 40;
+            const limiter = ctx.createDynamicsCompressor();
+            limiter.threshold.value = -9;
+            limiter.ratio.value = 12;
+            limiter.attack.value = 0.001;
+            limiter.release.value = 0.08;
+            out.connect(lowCut).connect(limiter).connect(ctx.destination);
+            return true;
+        } catch (e) {
+            // Don't leave a half-built context running; the next click retries.
+            try { if (ctx) ctx.close(); } catch (err) { /* ignore */ }
+            ctx = null;
+            return false;
+        }
+    }
+
+    // A few cents of random pitch so repeated clicks don't sound identical.
+    const vary = cents => 2 ** ((Math.random() * 2 - 1) * cents / 1200);
+
+    function noiseThrough(filter, start, stop) {
+        const src = ctx.createBufferSource();
+        src.buffer = noise;
+        src.loop = true;
+        src.connect(filter);
+        src.start(start, Math.random() * 0.9);
+        src.stop(stop);
+    }
+
+    // A burst of band-passed noise a millisecond or two long.
+    function tick(t, freq, q, level, decay) {
+        const filter = ctx.createBiquadFilter();
+        filter.type = 'bandpass';
+        filter.frequency.value = freq * vary(60);
+        filter.Q.value = q;
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0, t);
+        gain.gain.linearRampToValueAtTime(level, t + 0.0003);
+        gain.gain.setTargetAtTime(0, t + 0.0003, decay / 2.2);
+        filter.connect(gain).connect(out);
+        noiseThrough(filter, t, t + decay * 4 + 0.01);
+    }
+
+    // A faint, very short tone under a tick that gives it some body.
+    function ring(t, freq, level, decay) {
+        const osc = ctx.createOscillator();
+        osc.frequency.value = freq * vary(25);
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0, t);
+        gain.gain.linearRampToValueAtTime(level, t + 0.0004);
+        gain.gain.setTargetAtTime(0, t + 0.0004, decay / 2.2);
+        osc.connect(gain).connect(out);
+        osc.start(t);
+        osc.stop(t + decay * 4 + 0.01);
+    }
+
+    // Paper sliding over paper: filtered noise that swells, drifts in pitch
+    // and fades out.
+    function rustle(t, duration, level, fromFreq, toFreq) {
+        const filter = ctx.createBiquadFilter();
+        filter.type = 'bandpass';
+        filter.Q.value = 1.1;
+        filter.frequency.setValueAtTime(fromFreq * vary(60), t);
+        filter.frequency.linearRampToValueAtTime(toFreq, t + duration);
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0, t);
+        gain.gain.setTargetAtTime(level, t, 0.03);
+        gain.gain.setTargetAtTime(0, t + duration, 0.04);
+        filter.connect(gain).connect(out);
+        noiseThrough(filter, t, t + duration + 0.3);
+    }
+
+    // Start audio inside the click itself. iOS only allows audio from the
+    // gesture, so sounds played later (after the clipboard answers) need it.
+    function unlock() {
+        if (!setup()) return false;
+        try {
+            // 'suspended' before the first gesture; 'interrupted' on iOS after
+            // a call or an app switch. Both need resume() from a gesture.
+            if (ctx.state !== 'running') {
+                const resuming = ctx.resume();
+                // Sound is decoration; a blocked resume is not an error.
+                if (resuming) resuming.catch(() => {});
+            }
+        } catch (e) { /* ignore */ }
+        return true;
+    }
+
+    // kind: 'open' or 'close' a poem; 'next' or 'prev' to turn to another
+    // poem; 'copied' when the share link is copied; 'dark' or 'light' when
+    // the theme switch is flipped.
+    function play(kind) {
+        if (!unlock()) return;
+        try {
+            const t = ctx.currentTime + 0.01;
+            if (kind === 'open') {
+                tick(t, 5200, 1.3, 0.12, 0.0011);
+                ring(t, 3300, 0.035, 0.004);
+                rustle(t + 0.01, 0.38, 0.045, 1900, 2250);
+                tick(t + 0.45, 3600, 1.5, 0.09, 0.0016);
+            } else if (kind === 'close') {
+                tick(t, 5200, 1.3, 0.1, 0.0011);
+                ring(t, 3000, 0.03, 0.004);
+                rustle(t + 0.01, 0.24, 0.04, 2250, 1800);
+                tick(t + 0.3, 3600, 1.5, 0.08, 0.0016);
+            } else if (kind === 'next' || kind === 'prev') {
+                // A lighter, quicker page turn: the rustle rises going forward
+                // and falls going back, and settles as the new poem fades in.
+                const forward = kind === 'next';
+                tick(t, 5600, 1.3, 0.09, 0.001);
+                rustle(t + 0.005, 0.2, 0.035, forward ? 2000 : 2400, forward ? 2400 : 2000);
+                tick(t + 0.4, 3800, 1.5, 0.06, 0.0014);
+            } else if (kind === 'copied') {
+                // Two tiny rising pips: the link is on the clipboard.
+                tick(t, 6100, 2.2, 0.06, 0.0009);
+                ring(t, 3600, 0.04, 0.006);
+                const second = t + 0.065;
+                tick(second, 6100, 2.2, 0.05, 0.0009);
+                ring(second, 4500, 0.035, 0.008);
+            } else if (kind === 'dark' || kind === 'light') {
+                // A small switch: a light contact, then the snap. Going dark
+                // sounds a little lower and rings a little longer.
+                const night = kind === 'dark';
+                const pitch = night ? 0.84 : 1.08;
+                const tail = night ? 1.4 : 0.9;
+                tick(t, 5000, 1.4, 0.07, 0.0009);
+                const snap = t + 0.028 * vary(200);
+                tick(snap, 2600 * pitch, 1.6, 0.13, 0.0018 * tail);
+                ring(snap, 1750 * pitch, 0.045, 0.006 * tail);
+                ring(snap, 2950 * pitch, 0.02, 0.004 * tail);
+            }
+        } catch (e) { /* ignore */ }
+    }
+
+    return { play, unlock };
+})();
+
 function openModal(index, card, viaKeyboard = false) {
     cancelPendingNavigation();
+    state.isClosing = false;
     state.currentIndex = index;
     state.clickedCard = card;
     state.openedWithKeyboard = viaKeyboard;
@@ -369,6 +570,8 @@ function restoreCardFocus() {
 
 function closeModal() {
     cancelPendingNavigation();
+    // Cleared once the modal stops being active, when the close is finished.
+    state.isClosing = true;
 
     // Give the page its own colour back; it fades while the poem closes.
     document.documentElement.classList.remove('poem-open');
@@ -422,6 +625,7 @@ function closeModal() {
                 // Reset modal state
                 modal.classList.remove('active');
                 modal.setAttribute('aria-hidden', 'true');
+                state.isClosing = false;
                 restoreCardFocus();
                 modalPaper.classList.remove('fullscreen');
                 modalPaper.style.cssText = '';
@@ -476,6 +680,7 @@ function closeModal() {
                 setTimeout(() => {
                     modal.classList.remove('active');
                     modal.setAttribute('aria-hidden', 'true');
+                    state.isClosing = false;
                     restoreCardFocus();
                     modalPaper.style.cssText = '';
                     cardContent.style.cssText = '';
@@ -488,6 +693,7 @@ function closeModal() {
     } else {
         modal.classList.remove('active');
         modal.setAttribute('aria-hidden', 'true');
+        state.isClosing = false;
 
         document.body.classList.remove('modal-open');
         document.body.style.top = '';
@@ -496,11 +702,17 @@ function closeModal() {
     }
 }
 
-closeBtn.addEventListener('click', () => {
+// Close the poem from a click or key press. Ignored while it is already
+// closing, so repeated presses don't stack sounds or restart the animation.
+function requestClose() {
+    if (state.isClosing) return;
     if (window._haptics) window._haptics.trigger('light');
+    paperSound.play('close');
     closeModal();
     setTimeout(clearHash, 550);
-});
+}
+
+closeBtn.addEventListener('click', requestClose);
 
 // Navigation arrows
 navPrev.addEventListener('click', () => {
@@ -524,17 +736,15 @@ poemNavNext.addEventListener('click', () => {
     navigatePoem(1);
 });
 
-poemNavClose.addEventListener('click', () => {
-    if (window._haptics) window._haptics.trigger('light');
-    closeModal();
-    setTimeout(clearHash, 550);
-});
+poemNavClose.addEventListener('click', requestClose);
 
 function navigatePoem(direction) {
     // Ignore repeat presses until the current poem has faded out; otherwise
     // both calls compute their target from the same (stale) currentIndex.
-    if (state.isNavigating) return;
+    if (state.isNavigating || state.isClosing) return;
     state.isNavigating = true;
+    // Only buttons and arrow keys call this, so it always follows a gesture.
+    paperSound.play(direction > 0 ? 'next' : 'prev');
 
     const newIndex = state.currentIndex + direction;
 
@@ -615,20 +825,16 @@ function navigatePoem(direction) {
 }
 
 modal.addEventListener('click', (e) => {
-    if (e.target === modal) {
-        if (window._haptics) window._haptics.trigger('light');
-        closeModal();
-        setTimeout(clearHash, 550);
-    }
+    if (e.target === modal) requestClose();
 });
 
 document.addEventListener('keydown', (e) => {
-    if (!modal.classList.contains('active')) return;
+    // While the poem is closing it is still 'active' for the animation, but
+    // keys should no longer act on it.
+    if (!modal.classList.contains('active') || state.isClosing) return;
     
     if (e.key === 'Escape') {
-        if (window._haptics) window._haptics.trigger('light');
-        closeModal();
-        setTimeout(clearHash, 550);
+        requestClose();
     } else if (e.key === 'Tab') {
         // Trap focus within the modal so Tab can't escape into the (hidden) page.
         const focusable = Array.from(
@@ -1087,6 +1293,7 @@ if (darkModeToggle) {
         if (window._haptics) window._haptics.trigger('light');
         const html = document.documentElement;
         const isDark = html.classList.contains('dark-mode');
+        paperSound.play(isDark ? 'light' : 'dark');
 
         // Enable smooth transition
         html.classList.add('theme-transition');
