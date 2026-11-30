@@ -156,9 +156,11 @@ function getShareUrl() {
 
 function copyShareUrl() {
     const url = getShareUrl();
+    paperSound.unlock();
 
     navigator.clipboard.writeText(url).then(() => {
         if (window._haptics) window._haptics.trigger('success');
+        paperSound.play('copied');
         shareBtn.classList.add('copied');
 
         setTimeout(() => {
@@ -352,16 +354,26 @@ const paperSound = (() => {
         noiseThrough(filter, t, t + duration + 0.3);
     }
 
-    // kind: 'open' or 'close' a poem; 'next' or 'prev' to turn to another
-    // poem; 'dark' or 'light' when the theme switch is flipped.
-    function play(kind) {
-        if (!setup()) return;
+    // Start audio inside the click itself. iOS only allows audio from the
+    // gesture, so sounds played later (after the clipboard answers) need it.
+    function unlock() {
+        if (!setup()) return false;
         try {
             if (ctx.state === 'suspended') {
                 const resuming = ctx.resume();
                 // Sound is decoration; a blocked resume is not an error.
                 if (resuming) resuming.catch(() => {});
             }
+        } catch (e) { /* ignore */ }
+        return true;
+    }
+
+    // kind: 'open' or 'close' a poem; 'next' or 'prev' to turn to another
+    // poem; 'copied' when the share link is copied; 'dark' or 'light' when
+    // the theme switch is flipped.
+    function play(kind) {
+        if (!unlock()) return;
+        try {
             const t = ctx.currentTime + 0.01;
             if (kind === 'open') {
                 tick(t, 5200, 1.3, 0.12, 0.0011);
@@ -380,6 +392,13 @@ const paperSound = (() => {
                 tick(t, 5600, 1.3, 0.09, 0.001);
                 rustle(t + 0.005, 0.2, 0.035, forward ? 2000 : 2400, forward ? 2400 : 2000);
                 tick(t + 0.4, 3800, 1.5, 0.06, 0.0014);
+            } else if (kind === 'copied') {
+                // Two tiny rising pips: the link is on the clipboard.
+                tick(t, 6100, 2.2, 0.06, 0.0009);
+                ring(t, 3600, 0.04, 0.006);
+                const second = t + 0.065;
+                tick(second, 6100, 2.2, 0.05, 0.0009);
+                ring(second, 4500, 0.035, 0.008);
             } else if (kind === 'dark' || kind === 'light') {
                 // A small switch: a light contact, then the snap. Going dark
                 // sounds a little lower and rings a little longer.
@@ -395,7 +414,7 @@ const paperSound = (() => {
         } catch (e) { /* ignore */ }
     }
 
-    return { play };
+    return { play, unlock };
 })();
 
 function openModal(index, card) {
