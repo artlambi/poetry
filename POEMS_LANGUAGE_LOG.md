@@ -72,7 +72,7 @@
 ## Notes
 
 - Poems with illustrations: "Le foetus et le squelette" and "Ode à la pomme de terre"
-- All redirect pages have locale metadata (fr_FR, nl_NL, it_IT)
-- poems.js is the single source of truth; this log, the redirect pages,
+- All poem pages have locale metadata (fr_FR, nl_NL, it_IT)
+- poems.js is the single source of truth; this log, the poem pages,
   sitemap.xml, llms.txt, and the noscript/JSON-LD sections of index.html
   are all regenerated from it by scripts/generate.js

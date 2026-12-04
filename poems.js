@@ -2,7 +2,7 @@
 //
 // Loaded by index.html before app.js. After editing this file, run
 //   node scripts/generate.js
-// to regenerate everything derived from it: the per-poem redirect pages,
+// to regenerate everything derived from it: the per-poem pages,
 // sitemap.xml, llms.txt, POEMS_LANGUAGE_LOG.md, and the noscript + JSON-LD
 // sections of index.html.
 //

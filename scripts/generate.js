@@ -2,7 +2,7 @@
 // Regenerates everything derived from poems.js — the single source of truth
 // for poem data:
 //
-//   * one redirect page per poem (<slug>.html)
+//   * one static page per poem (<slug>.html), holding the full poem
 //   * sitemap.xml
 //   * llms.txt
 //   * POEMS_LANGUAGE_LOG.md
@@ -83,11 +83,67 @@ function spliceSection(html, name, replacement) {
 }
 
 // ---------------------------------------------------------------------------
-// Redirect pages
+// Poem pages
+//
+// Each <slug>.html holds the full poem as plain, static HTML so that search
+// engines and AI crawlers (most of which run no JavaScript) can read it at its
+// own URL. Visitors with JavaScript are sent straight on to the interactive
+// view on the homepage; the script sits in <head> so nothing paints first.
 
-function redirectPage(poem) {
+const AUTHOR = {
+    '@type': 'Person',
+    name: 'Christian Lambillotte',
+    birthDate: '1957',
+    deathDate: '2026',
+    url: SITE + '/',
+};
+const BACK_LABELS = {
+    fr: 'Tous les poèmes de Christian Lambillotte',
+    nl: 'Alle gedichten van Christian Lambillotte',
+    it: 'Tutte le poesie di Christian Lambillotte',
+};
+
+// Stanzas become paragraphs and line breaks become <br>, so the verse
+// structure survives in parsers that ignore CSS white-space.
+function poemBodyHtml(poem) {
+    return poem.text.trim().split(/\n\s*\n/).map(stanza => {
+        const lines = stanza.split('\n').map(l => l.trim()).filter(Boolean);
+        return '            <p>' + lines.join('<br>\n            ') + '</p>';
+    }).join('\n');
+}
+
+function poemJsonLd(poem) {
+    const url = `${SITE}/${poem.slug}.html`;
+    const data = {
+        '@context': 'https://schema.org',
+        '@type': 'CreativeWork',
+        '@id': url,
+        url,
+        name: poem.title,
+        genre: 'Poetry',
+        inLanguage: poem.lang,
+        description: poem.summary,
+        author: AUTHOR,
+    };
+    if (poem.date) data.dateCreated = poem.date;
+    if (poem.image) data.image = `${SITE}/${poem.image}`;
+    data.isPartOf = {
+        '@type': 'CollectionPage',
+        name: 'Les poèmes de Christian Lambillotte',
+        url: SITE + '/',
+    };
+    data.text = stripTags(poem.text).trim();
+    // "<" is escaped so poem text can never close the <script> element.
+    return JSON.stringify(data, null, 4).replace(/</g, '\\u003c')
+        .split('\n').map(l => '    ' + l).join('\n');
+}
+
+function poemPage(poem) {
+    const title = escapeAttr(poem.title);
     const fullTitle = escapeAttr(`${poem.title} - Christian Lambillotte`);
     const desc = escapeAttr(metaDescription(poem));
+    const url = `${SITE}/${poem.slug}.html`;
+    const image = poem.image ? `\n            <img src="/${poem.image}" alt="">` : '';
     return `<!DOCTYPE html>
 <html lang="${poem.lang}">
 <head>
@@ -95,12 +151,18 @@ function redirectPage(poem) {
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>${fullTitle}</title>
     <meta name="description" content="${desc}">
+    <meta name="author" content="Christian Lambillotte">
+    <link rel="canonical" href="${url}">
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+
+    <!-- Readers with JavaScript get the interactive view of this poem -->
+    <script>window.location.replace('/#${poem.slug}');</script>
 
     <!-- Open Graph / Facebook -->
     <meta property="og:type" content="article">
     <meta property="og:title" content="${fullTitle}">
     <meta property="og:description" content="${desc}">
-    <meta property="og:url" content="${SITE}/${poem.slug}.html">
+    <meta property="og:url" content="${url}">
     <meta property="og:locale" content="${LOCALES[poem.lang]}">
 
     <!-- Twitter -->
@@ -108,13 +170,40 @@ function redirectPage(poem) {
     <meta name="twitter:title" content="${fullTitle}">
     <meta name="twitter:description" content="${desc}">
 
-    <!-- Redirect to main site -->
-    <meta http-equiv="refresh" content="0;url=/#${poem.slug}">
-    <link rel="canonical" href="${SITE}/#${poem.slug}">
+    <script type="application/ld+json">
+${poemJsonLd(poem)}
+    </script>
+
+    <style>
+        :root { color-scheme: light dark; }
+        body {
+            margin: 0;
+            padding: 3rem 1.5rem;
+            background: light-dark(#ecebeb, #121212);
+            color: light-dark(#000000, #e5e5e5);
+            font-family: 'EB Garamond', Georgia, 'Times New Roman', serif;
+            font-size: 1.25rem;
+            line-height: 1.5;
+        }
+        main { max-width: 32rem; margin: 0 auto; }
+        h1 { font-size: 2rem; font-weight: 500; margin: 0 0 0.25rem; }
+        .author { margin: 0 0 2rem; opacity: 0.6; }
+        img { display: block; max-width: 100%; height: auto; margin: 0 0 2rem; }
+        nav { margin-top: 3rem; font-size: 1rem; }
+        a { color: inherit; }
+    </style>
 </head>
 <body>
-    <p>Redirecting to <a href="/#${poem.slug}">${poem.title}</a>...</p>
-    <script>window.location.replace('/#${poem.slug}');</script>
+    <main>
+        <article lang="${poem.lang}">
+            <h1>${title}</h1>
+            <p class="author">Christian Lambillotte</p>${image}
+${poemBodyHtml(poem)}
+        </article>
+        <nav>
+            <a href="/">${BACK_LABELS[poem.lang]}</a>
+        </nav>
+    </main>
 </body>
 </html>
 `;
@@ -197,8 +286,8 @@ ${counts}
 ## Notes
 
 - Poems with illustrations: ${illustrated}
-- All redirect pages have locale metadata (${Object.values(LOCALES).join(', ')})
-- poems.js is the single source of truth; this log, the redirect pages,
+- All poem pages have locale metadata (${Object.values(LOCALES).join(', ')})
+- poems.js is the single source of truth; this log, the poem pages,
   sitemap.xml, llms.txt, and the noscript/JSON-LD sections of index.html
   are all regenerated from it by scripts/generate.js
 `;
@@ -222,7 +311,8 @@ function updateIndexHtml() {
                 '@type': 'CreativeWork',
                 position: i + 1,
                 name: p.title,
-                '@id': '#' + p.slug,
+                inLanguage: p.lang,
+                url: `${SITE}/${p.slug}.html`,
             })),
         },
     };
@@ -243,7 +333,7 @@ function updateIndexHtml() {
 
 console.log(`Generating from poems.js (${poems.length} poems):`);
 for (const poem of poems) {
-    writeIfChanged(`${poem.slug}.html`, redirectPage(poem));
+    writeIfChanged(`${poem.slug}.html`, poemPage(poem));
 }
 writeIfChanged('sitemap.xml', sitemap());
 writeIfChanged('llms.txt', llmsTxt());
